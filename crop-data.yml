@@ -1,0 +1,47 @@
+name: Update crop progress data
+
+# NASS releases Crop Progress Mondays at 3:00 PM Central (Tuesday after a Monday holiday). These UTC times fall after
+# the release in both winter (Central = UTC-6) and daylight time (UTC-5), so no clock-change edit is needed:
+# Monday 21:30, 22:30 and 23:30 UTC, then Tuesday 14:30 and 21:30 UTC as catch-up and holiday runs.
+# Outside the season (about December to March) NASS posts nothing and a run commits nothing.
+on:
+  schedule:
+    - cron: '30 21,22,23 * * 1'
+    - cron: '30 14,21 * * 2'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Rebuild even if no new week is found'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: crop-data
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build crop data
+        env:
+          NASS_API_KEY: ${{ secrets.NASS_API_KEY }}
+        run: |
+          ARGS="--out data/crop"
+          if [ "${{ github.event.inputs.force }}" = "true" ]; then ARGS="$ARGS --force"; fi
+          python crop_data/build_crop_data.py $ARGS
+      - name: Commit data
+        run: |
+          git config user.name "crop-data-bot"
+          git config user.email "crop-data-bot@users.noreply.github.com"
+          git add data/crop
+          if git diff --cached --quiet; then echo "No changes"; exit 0; fi
+          git commit -m "Crop data update"
+          git pull --rebase
+          git push
