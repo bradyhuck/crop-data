@@ -29,19 +29,22 @@ def log(m):
     print(m, flush=True)
 
 
-def fetch_rows(commodity, stat, key, api_dir):
+def fetch_rows(commodity, stat, key, api_dir, level="NATIONAL", year=None):
     if api_dir:
-        p = os.path.join(api_dir, f"QS_{commodity}_{stat}.json")
+        p = os.path.join(api_dir, f"QS_{commodity}_{stat}" + ("_STATE" if level == "STATE" else "") + ".json")
         if not os.path.exists(p):
             raise Fail(f"missing test file {p}")
         return json.load(open(p))["data"]
     q = {"key": key, "source_desc": "SURVEY", "sector_desc": "CROPS", "commodity_desc": commodity,
-         "statisticcat_desc": stat, "agg_level_desc": "NATIONAL", "freq_desc": "WEEKLY",
-         "year__GE": str(START_YEAR), "format": "JSON"}
+         "statisticcat_desc": stat, "agg_level_desc": level, "freq_desc": "WEEKLY", "format": "JSON"}
+    if year:
+        q["year"] = str(year)
+    else:
+        q["year__GE"] = str(START_YEAR)
     url = API + "?" + urllib.parse.urlencode(q)
     last = None
     for i in range(4):
-        log(f"request: {commodity} {stat} (try {i + 1})")
+        log(f"request: {commodity} {stat} {level} {year or 'all years'} (try {i + 1})")
         try:
             with urllib.request.urlopen(urllib.request.Request(url), timeout=120) as r:   # no custom headers
                 return json.loads(r.read().decode("utf-8", "replace"))["data"]
@@ -132,6 +135,73 @@ def build(key, api_dir, warnings, used):
     return crops
 
 
+def parse_group(prog, cond, prefixes, order, used, ck):
+    """Same row parsing as the national build, for one set of rows (one state)."""
+    out = {"progress": {}, "condition": None}
+    stages = {}
+    for r in prog:
+        sd = (r.get("short_desc") or "").upper()
+        if not any(sd.startswith(p) for p in prefixes) or "SILAGE" in sd or "ORGANIC" in sd or ", MEASURED IN PCT " not in sd:
+            continue
+        st = sd.split(", MEASURED IN PCT ", 1)[1].strip().lower()
+        v, d = num(r.get("Value")), r.get("week_ending")
+        if v is not None and d:
+            stages.setdefault(st, {})[d] = v
+    for st in sorted(stages, key=lambda x: (order.index(x) if x in order else 99, x)):
+        ds = sorted(stages[st])
+        out["progress"][st] = {"label": st.capitalize(), "dates": ds, "vals": [stages[st][d] for d in ds]}
+    cls = {c: {} for c in CLASSES}
+    for r in cond:
+        sd = (r.get("short_desc") or "").upper()
+        if not any(sd.startswith(p) for p in prefixes) or "SILAGE" in sd or "ORGANIC" in sd or ", MEASURED IN PCT " not in sd:
+            continue
+        c = sd.split(", MEASURED IN PCT ", 1)[1].strip().lower().replace(" ", "_")
+        v, d = num(r.get("Value")), r.get("week_ending")
+        if c in cls and v is not None and d:
+            cls[c][d] = v
+    good = [d for d in sorted(cls["excellent"]) if all(d in cls[c] for c in CLASSES) and abs(sum(cls[c][d] for c in CLASSES) - 100) <= 1.5]
+    if good:
+        out["condition"] = {"dates": good}
+        for c in CLASSES:
+            out["condition"][c] = [cls[c][d] for d in good]
+    return out
+
+
+def build_states(key, api_dir, warnings, used, this_year):
+    """State-level weekly progress and condition for the last 7 years (enough for last year and a 5-year average)."""
+    files = {}
+    years = list(range(this_year - 6, this_year + 1))
+    for ck, name, com, prefixes, order, required in CROPS:
+        try:
+            if api_dir:
+                prog, cond = fetch_rows(com, "PROGRESS", key, api_dir, "STATE"), fetch_rows(com, "CONDITION", key, api_dir, "STATE")
+            else:
+                prog, cond = [], []
+                for y in years:
+                    prog += fetch_rows(com, "PROGRESS", key, api_dir, "STATE", y)
+                    cond += fetch_rows(com, "CONDITION", key, api_dir, "STATE", y)
+        except Fail as e:
+            warnings.append(f"states {ck}: skipped ({e})")
+            continue
+        groups = {}
+        for kind, rows in (("p", prog), ("c", cond)):
+            for r in rows:
+                st = (r.get("state_alpha") or "").upper()
+                if len(st) == 2 and st != "US" and (r.get("week_ending") or "")[:4].isdigit() and int(r["week_ending"][:4]) >= this_year - 6:
+                    groups.setdefault(st, {"p": [], "c": [], "name": r.get("state_name") or st})[kind].append(r)
+        states = {}
+        for st in sorted(groups):
+            g = parse_group(groups[st]["p"], groups[st]["c"], prefixes, order, used, ck)
+            if g["progress"] or g["condition"]:
+                g["name"] = str(groups[st]["name"]).title()
+                states[st] = g
+        if states:
+            files[ck] = {"crop": name, "states": states}
+        else:
+            warnings.append(f"states {ck}: no state data found")
+    return files
+
+
 def latest(crops):
     m = ""
     for c in crops.values():
@@ -147,6 +217,7 @@ def main():
     ap.add_argument("--out", default="data/crop")
     ap.add_argument("--api-dir", default=None)
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--skip-states", action="store_true", help="national data only")
     a = ap.parse_args()
     key = os.environ.get("NASS_API_KEY", "")
     if not key and not a.api_dir:
@@ -161,23 +232,44 @@ def main():
     new_latest = latest(crops)
     if old and new_latest < latest(old["crops"]):
         raise SystemExit(f"STOPPED, nothing written: newest week {new_latest} is older than the published {latest(old['crops'])}")
-    if old and old["crops"] == crops and not a.force:
-        log("nothing new")
-        return
     now = dt.datetime.now(TZ).replace(microsecond=0).isoformat()
     os.makedirs(a.out, exist_ok=True)
-    doc = {"updated": now, "updated_zone": "America/Chicago", "source": "USDA National Agricultural Statistics Service, Crop Progress", "crops": crops}
-    with open(fp, "w") as f:
-        json.dump(doc, f, separators=(",", ":"))
+    changed = False
+    if not (old and old["crops"] == crops) or a.force:
+        doc = {"updated": now, "updated_zone": "America/Chicago", "source": "USDA National Agricultural Statistics Service, Crop Progress", "crops": crops}
+        with open(fp, "w") as f:
+            json.dump(doc, f, separators=(",", ":"))
+        changed = True
+    # state level (optional: a failure here never blocks the national data)
+    nstates = {}
+    if not a.skip_states:
+        try:
+            sfiles = build_states(key, a.api_dir, warnings, used, int(new_latest[:4]))
+        except Exception as e:
+            sfiles = {}
+            warnings.append(f"states: skipped ({e})".replace(key, "[key]") if key else f"states: skipped ({e})")
+        for ck, sd in sfiles.items():
+            sp = os.path.join(a.out, f"crop_states_{ck}.json")
+            prev = json.load(open(sp)) if os.path.exists(sp) else None
+            nstates[ck] = len(sd["states"])
+            if prev and prev.get("states") == sd["states"] and not a.force:
+                continue
+            doc = {"updated": now, "updated_zone": "America/Chicago", "source": "USDA National Agricultural Statistics Service, Crop Progress", **sd}
+            with open(sp, "w") as f:
+                json.dump(doc, f, separators=(",", ":"))
+            changed = True
+    if not changed:
+        log("nothing new")
+        return
     status = {"updated": now, "latest_week_ending": new_latest,
               "per_crop_latest": {k: max([s["dates"][-1] for s in c["progress"].values()] + ([c["condition"]["dates"][-1]] if c["condition"] else [])) for k, c in crops.items()},
+              "states_per_crop": nstates,
               "matched_short_desc": {k: sorted(v) for k, v in used.items()}, "warnings": warnings}
     with open(os.path.join(a.out, "crop_status.json"), "w") as f:
         json.dump(status, f, indent=1)
-    log(f"published {len(crops)} crops; latest week ending {new_latest}; warnings: {len(warnings)}")
+    log(f"published {len(crops)} crops; latest week ending {new_latest}; states per crop {nstates}; warnings: {len(warnings)}")
     for w in warnings[:40]:
         log("warning: " + w)
-
 
 if __name__ == "__main__":
     main()
