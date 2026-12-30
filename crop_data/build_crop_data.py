@@ -180,6 +180,13 @@ def build_states(key, api_dir, warnings, used, this_year):
                 for y in years:
                     prog += fetch_rows(com, "PROGRESS", key, api_dir, "STATE", y)
                     cond += fetch_rows(com, "CONDITION", key, api_dir, "STATE", y)
+                if ck == "winter_wheat":
+                    # NASS files winter wheat by crop year: fall planting for the next crop carries next year's number
+                    try:
+                        prog += fetch_rows(com, "PROGRESS", key, api_dir, "STATE", this_year + 1)
+                        cond += fetch_rows(com, "CONDITION", key, api_dir, "STATE", this_year + 1)
+                    except Fail as e:
+                        warnings.append(f"states {ck}: fall {this_year} reports (crop year {this_year + 1}) not loaded ({e})")
         except Fail as e:
             warnings.append(f"states {ck}: skipped ({e})")
             continue
@@ -241,7 +248,7 @@ def main():
             json.dump(doc, f, separators=(",", ":"))
         changed = True
     # state level (optional: a failure here never blocks the national data)
-    nstates = {}
+    nstates, slast = {}, {}
     if not a.skip_states:
         try:
             sfiles = build_states(key, a.api_dir, warnings, used, int(new_latest[:4]))
@@ -252,6 +259,7 @@ def main():
             sp = os.path.join(a.out, f"crop_states_{ck}.json")
             prev = json.load(open(sp)) if os.path.exists(sp) else None
             nstates[ck] = len(sd["states"])
+            slast[ck] = {ab: max([x["dates"][-1] for x in o["progress"].values()] + ([o["condition"]["dates"][-1]] if o["condition"] else [])) for ab, o in sd["states"].items()}
             if prev and prev.get("states") == sd["states"] and not a.force:
                 continue
             doc = {"updated": now, "updated_zone": "America/Chicago", "source": "USDA National Agricultural Statistics Service, Crop Progress", **sd}
@@ -264,6 +272,7 @@ def main():
     status = {"updated": now, "latest_week_ending": new_latest,
               "per_crop_latest": {k: max([s["dates"][-1] for s in c["progress"].values()] + ([c["condition"]["dates"][-1]] if c["condition"] else [])) for k, c in crops.items()},
               "states_per_crop": nstates,
+              "states_last_report": slast,
               "matched_short_desc": {k: sorted(v) for k, v in used.items()}, "warnings": warnings}
     with open(os.path.join(a.out, "crop_status.json"), "w") as f:
         json.dump(status, f, indent=1)
